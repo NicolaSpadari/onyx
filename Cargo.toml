@@ -3,6 +3,7 @@ name = "onyx"
 version = "1.0.0"
 description = "GitHub Actions of your repositories in the macOS menu bar"
 repository = "https://github.com/NicolaSpadari/onyx"
+license = "MIT"
 edition = "2024"
 publish = false
 

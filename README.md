@@ -10,6 +10,7 @@ See what is deploying, at which step, and what broke, across all your repositori
 [![Latest release](https://img.shields.io/github/v/release/NicolaSpadari/onyx?style=flat-square&color=22262d)](https://github.com/NicolaSpadari/onyx/releases/latest)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-22262d?style=flat-square&logo=apple&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-22262d?style=flat-square&logo=rust&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22262d?style=flat-square)](LICENSE)
 [![GPUI](https://img.shields.io/badge/UI-GPUI-22262d?style=flat-square)](https://gpui.rs)
 
 [Install](#install) · [Log in](#log-in-with-gh) · [Features](#features) · [Settings](#settings) · [Rate limit](#rate-limit) · [Build](#build)
@@ -110,3 +111,7 @@ cargo run -- --open   # development
 [GPUI](https://gpui.rs), [GPUI Kit](https://github.com/longbridge/gpui-kit),
 [tray-icon](https://github.com/tauri-apps/tray-icon) and [Lucide](https://lucide.dev) icons. Inspired by
 [RepoBar](https://github.com/steipete/RepoBar).
+
+## License
+
+[MIT](LICENSE)
