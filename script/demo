@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Takes the README screenshots: the real app against a fake local GitHub, with made-up repositories.
+
+Runs in a temporary HOME, so the settings and the login of the user are not involved.
+"""
+
+import json
+import os
+import subprocess
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUTPUT = ROOT / "docs/screenshots"
+NOW = datetime.now(timezone.utc)
+
+# name: (open pull requests, open issues, latest release)
+REPOS = {
+    "storefront": (7, 12, "v4.2.0"),
+    "checkout-api": (3, 5, "v2.18.1"),
+    "mobile-app": (11, 24, "v1.9.0"),
+    "design-system": (2, 8, "v6.0.3"),
+    "search-service": (4, 3, "v0.14.2"),
+    "docs": (1, 6, "v2026.12"),
+}
+
+# repo, workflow, branch, author, title, minutes since the start, duration in minutes, outcome
+RUNS = [
+    ("storefront", "Deploy", "main", "ada", "feat(cart): keep items across devices", 3, None, "in_progress"),
+    ("storefront", "Tests", "feature/gift-cards", "grace", "feat: gift cards", 26, 6, "success"),
+    ("checkout-api", "Deploy", "stage", "linus", "fix(tax): round once per order", 1, None, "in_progress"),
+    ("checkout-api", "Lint", "fix/tax-rounding", "linus", "fix(tax): round once per order", 1, None, "queued"),
+    ("mobile-app", "Build", "main", "margaret", "chore: update the splash screen", 48, 11, "failure"),
+    ("design-system", "Release", "v6.0.3", "ada", "chore: release v6.0.3", 190, 3, "success"),
+    ("search-service", "Deploy", "main", "ken", "perf: warm the index on start", 74, 5, "success"),
+    ("docs", "Publish", "main", "grace", "docs: explain webhooks", 1500, 2, "success"),
+]
+JOBS = {
+    "storefront": [("build", "completed", None), ("test", "completed", None), ("deploy", "in_progress", "Push image")],
+    "checkout-api": [("build", "in_progress", "Install dependencies"), ("deploy", "queued", None)],
+}
+
+
+def stamp(minutes_ago):
+    return (NOW - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run(number, repo, workflow, branch, author, title, started, duration, outcome):
+    active = duration is None
+    return {
+        "id": number,
+        "name": workflow,
+        "display_title": title,
+        "head_branch": branch,
+        "event": "push",
+        "status": outcome if active else "completed",
+        "conclusion": None if active else outcome,
+        "workflow_id": sum(map(ord, workflow)),
+        "html_url": f"https://github.com/acme/{repo}/actions/runs/{number}",
+        "run_started_at": stamp(started),
+        "updated_at": stamp(0 if active else started - duration),
+        "actor": {"login": author},
+    }
+
+
+def runs(repo):
+    recent = [row for row in RUNS if row[0] == repo]
+    result = [run(1000 * (index + 1) + len(repo), *row) for index, row in enumerate(recent)]
+    _, workflow, branch, author, title, *_ = recent[0]
+    for age in range(1, 20):
+        duration = 4 + (age * 7 + len(repo)) % 5
+        outcome = "failure" if (age + len(repo)) % 9 == 0 else "success"
+        result.append(run(age, repo, workflow, branch, author, title, 1600 + age * 300, duration, outcome))
+    return {"workflow_runs": result}
+
+
+def jobs(repo):
+    return {
+        "jobs": [
+            {"name": name, "status": status, "steps": [{"name": step, "status": "in_progress"}] if step else []}
+            for name, status, step in JOBS[repo]
+        ]
+    }
+
+
+def overviews():
+    return {
+        "data": {
+            f"r{index}": {
+                "pullRequests": {"totalCount": pulls},
+                "issues": {"totalCount": issues},
+                "latestRelease": {"tagName": tag, "url": f"https://github.com/acme/{name}/releases"},
+            }
+            for index, (name, (pulls, issues, tag)) in enumerate(REPOS.items())
+        }
+    }
+
+
+class GitHub(BaseHTTPRequestHandler):
+    def reply(self, body):
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-RateLimit-Limit", "5000")
+        self.send_header("X-RateLimit-Remaining", "4870")
+        self.send_header("X-RateLimit-Reset", str(int((NOW + timedelta(minutes=42)).timestamp())))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        repo = self.path.split("/")[3]
+        if "/jobs" not in self.path:
+            self.reply(runs(repo))
+        elif "/runs/1" in self.path:
+            self.reply(jobs(repo))
+        else:
+            self.reply({"jobs": []})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply(overviews())
+
+    def log_message(self, *_):
+        pass
+
+
+def screenshot(name, view, preset, commands=(), appearance="dark"):
+    with tempfile.TemporaryDirectory() as home:
+        folder = Path(home, "Library/Application Support/Onyx")
+        folder.mkdir(parents=True)
+        features = {"history": True, "issues": True, "releases": True} if preset == "full" else {}
+        settings = {"repos": [f"acme/{repo}" for repo in REPOS], "view": view, "scale": "large", "features": features}
+        (folder / "settings.json").write_text(json.dumps(settings))
+        script = ["wait 3500", f"appearance {appearance}", *commands, "wait 500", f"screenshot {OUTPUT / name}.png", "quit"]
+        environment = {
+            "HOME": home,
+            "PATH": os.environ["PATH"],
+            "GH_TOKEN": "demo",
+            "ONYX_API": f"http://127.0.0.1:{server.server_port}",
+            "GPUI_KIT_DRIVER": "stdin",
+        }
+        subprocess.run(
+            [ROOT / "target/debug/onyx", "--open"],
+            input="\n".join(script) + "\n",
+            env=environment,
+            text=True,
+            check=True,
+            timeout=60,
+            stdout=subprocess.DEVNULL,
+        )
+        print(name)
+
+
+subprocess.run(["cargo", "build", "--features", "driver"], cwd=ROOT, check=True)
+OUTPUT.mkdir(parents=True, exist_ok=True)
+server = ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+screenshot("cards", "cards", "default")
+screenshot("cards-light", "cards", "full", appearance="light")
+screenshot("list", "list", "default")
+screenshot("runs", "runs", "default")
+screenshot("settings", "cards", "default", ["click label:Settings"])

@@ -1,0 +1,37 @@
+[package]
+name = "onyx"
+version = "1.0.0"
+description = "GitHub Actions of your repositories in the macOS menu bar"
+repository = "https://github.com/NicolaSpadari/onyx"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+futures = "0.3"
+gpui-kit = "1.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication", "NSScreen"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSGeometry", "NSString", "NSValue"] }
+objc2-service-management = "0.3"
+resvg = { version = "0.49", default-features = false }
+security-framework = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = { version = "0.29", default-features = false }
+ureq = { version = "3", features = ["json"] }
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[lints.clippy]
+all = "warn"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+strip = true
