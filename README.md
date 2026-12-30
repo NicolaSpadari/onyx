@@ -110,7 +110,7 @@ answers that say nothing changed. When less than 10% of the quota is left, it sl
 
 ## Build
 
-Requires an Apple silicon Mac with macOS 15, the Xcode Command Line Tools and Blood 0.0.26.
+Requires an Apple silicon Mac with macOS 15, the Xcode Command Line Tools and Blood 0.0.27.
 
 ```sh
 blood test
