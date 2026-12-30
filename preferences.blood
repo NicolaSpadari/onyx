@@ -100,6 +100,10 @@ priv fn input(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, mo
     v.on_key(.Enter, ui.Mods {}, move enter)
 }
 
+pub const VERSION: str = "2.0.2"
+/// The version of Blood it is built with: the `toolchain` of `package.blood`.
+pub const BLOOD: str = "0.0.27"
+
 pub fn preferences(a: App, l: Look, mut v: ui.View<Msg>) needs { Mac } {
     let s = a.store.settings
     v.col("preferences", ui.Box { gap: l.rem, pad: l.pad(1.0, 1.0) }) { mut v =>
@@ -173,6 +177,10 @@ pub fn preferences(a: App, l: Look, mut v: ui.View<Msg>) needs { Mac } {
                     control(mut v, l, "save", Control { label: "Save in Keychain", outlined: true }, .SaveToken)
                 }
             }
+        }
+        section(mut v, l, "About") { mut v =>
+            hint(mut v, l, "version", "Onyx $VERSION")
+            hint(mut v, l, "blood", "Blood $BLOOD")
         }
     }
 }

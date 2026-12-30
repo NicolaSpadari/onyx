@@ -224,3 +224,10 @@ test "a token typed over its dots is kept whole" {
         assert a.form.token == "ghp_12"
     }
 }
+
+test "the settings tell the versions of the manifest" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"$VERSION\"") && manifest.contains("toolchain: \"$BLOOD\"")
+    }
+}
