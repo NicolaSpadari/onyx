@@ -7,6 +7,7 @@
 **Your GitHub Actions, at a glance, in the macOS menu bar.**<br>
 See what is deploying, at which step, and what broke, across all your repositories.
 
+[![Latest release](https://img.shields.io/github/v/release/NicolaSpadari/onyx?style=flat-square&color=22262d)](https://github.com/NicolaSpadari/onyx/releases/latest)
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-22262d?style=flat-square&logo=apple&logoColor=white)
 [![Blood](https://img.shields.io/badge/written%20in-Blood-b3202c?style=flat-square)](https://blood-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22262d?style=flat-square)](LICENSE)
@@ -49,11 +50,27 @@ Onyx is written in [Blood](https://blood-lang.org). The first version, in Rust a
 <br><sub>Made-up repositories, from <code>script/demo</code>.</sub>
 </div>
 
+## Compared with the Rust version
+
+| | Onyx | Onyx in Rust |
+| --- | --- | --- |
+| Size of the app | **2.4 MB** | 23 MB |
+| macOS | 15 or later | 13 or later |
+
+The features and the settings are the same.
+
 ## Install
 
-There is no download of this version yet, and the [1.0.0 release](https://github.com/NicolaSpadari/onyx/releases/latest)
-is the Rust one. [Build it](#build) with `./script/bundle --install`, which puts it in Applications and
-starts it. Then log in to GitHub and add your repositories in Settings.
+1. Download `Onyx.dmg` from the [latest release](https://github.com/NicolaSpadari/onyx/releases/latest) and drag
+   Onyx to Applications.
+2. The app is signed but not notarized, so macOS blocks the first launch. Allow it with:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Onyx.app
+   ```
+
+3. Log in to GitHub, see below.
+4. Open Onyx and add your repositories in Settings.
 
 ### Log in with `gh`
 
