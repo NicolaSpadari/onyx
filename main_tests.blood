@@ -1,0 +1,226 @@
+namespace onyx
+
+const STARTED: i64 = 1_800_000_000
+
+priv fn run(id: u64, status: str, conclusion: str, minutes: i64) -> Run {
+    Run {
+        id, name: .Some("Deploy"), display_title: "Title", head_branch: .Some("main"), event: "push"
+        status: status.clone(), conclusion: if conclusion.is_empty() { .None } else { .Some(conclusion.clone()) }
+        workflow_id: 1, html_url: "", run_started_at: "", updated_at: "", actor: .None
+        started: STARTED, updated: STARTED + minutes * 60
+    }
+}
+
+test "durations and ages use the largest units" {
+    assert duration(9) == "9s"
+    assert duration(245) == "4m 05s"
+    assert duration(3780) == "1h 03m"
+    assert age(20) == "now"
+    assert age(125 * 60) == "2h ago"
+    assert age(4 * 86400) == "4d ago"
+}
+
+test "a repository can be a name or a URL" {
+    for input in ["acme/web", " https://github.com/acme/web.git ", "https://github.com/acme/web/actions"] {
+        assert parse_repo(input) == Option.Some("acme/web")
+    }
+}
+
+test "incomplete or unsafe repositories are refused" {
+    for input in ["", "acme", "acme/we\"b", "acme/web?x=1", "acme/.git"] { assert parse_repo(input).is_none() }
+}
+
+test "presets are distinct and full has everything" {
+    for i in 0..PRESETS.len() { for n in 0..i { assert preset(i) != preset(n) } }
+    for on in preset(4).list() { assert on }
+    assert Features.of(preset(3).list()) == preset(3)
+}
+
+test "settings fill missing fields with defaults" {
+    let s = parse_settings("{\"repos\":[\"acme/web\"],\"features\":{\"issues\":true}}")?
+    assert s.active_secs == 10
+    assert s.features.issues && s.features.runs
+}
+
+test "a settings file of Onyx reads the same and survives a round trip" {
+    for auth in ["\"token\"", "{ \"gh\": null }", "{\"gh\": \"ada\"}"] {
+        let s = parse_settings("{\"repos\":[\"a/b\"],\"view\":\"runs\",\"scale\":\"large\",\"auth\":$auth,\"deploys_only\":true}")?
+        assert s.view is .Runs
+        assert s.scale is .Large
+        assert parse_settings(std.json.encode(s))? == s
+    }
+    assert parse_settings("{\"auth\":{\"gh\":\"ada\"}}")?.login() == Auth.Gh(.Some("ada"))
+    assert parse_settings("{\"auth\":\"token\"}")?.login() == Auth.Token
+}
+
+test "hand-written mistakes are errors" {
+    for json in ["{\"repos\":[\"acme\"]}", "{\"repos\":[\"acme/web\",]}", "{\"auth\":\"tokn\"}"] {
+        assert (try parse_settings(json)).is_err()
+    }
+}
+
+test "the state covers active and finished runs" {
+    assert run(1, "in_progress", "", 1).state() == RunState.Running
+    assert run(1, "queued", "", 1).state() == RunState.Queued
+    assert run(1, "waiting", "", 1).state() == RunState.Queued
+    assert run(1, "completed", "success", 1).state() == RunState.Success
+    assert run(1, "completed", "timed_out", 1).state() == RunState.Failure
+    assert run(1, "completed", "cancelled", 1).state() == RunState.Neutral
+}
+
+test "a workflow without a name shows its file" {
+    let r = run(1, "queued", "", 0)
+    r.name = .Some(".github/workflows/deploy.yaml")
+    assert r.workflow() == "deploy.yaml"
+    r.name = .Some("Build / Deploy")
+    assert r.workflow() == "Build / Deploy"
+}
+
+test "the expected duration is the median and prefers the branch" {
+    let other = run(5, "completed", "success", 60)
+    other.head_branch = .Some("stage")
+    let runs: Vec<Run> = [
+        run(1, "completed", "success", 4), run(2, "completed", "success", 6), run(3, "completed", "success", 30)
+        run(4, "completed", "failure", 1), other,
+    ]
+    let active = run(9, "in_progress", "", 0)
+    assert expected_duration(runs, active) == Option.Some(360)
+    active.head_branch = .Some("feature")
+    assert expected_duration(runs, active) == Option.Some(1800)
+    active.workflow_id = 2
+    assert expected_duration(runs, active).is_none()
+}
+
+test "deploys exclude pull requests and other branches" {
+    let r = run(1, "queued", "", 0)
+    assert r.is_deploy(["main"])
+    r.event = "pull_request"
+    assert !r.is_deploy(["main"])
+    r.event = "push"
+    r.head_branch = .Some("feature")
+    assert !r.is_deploy(["main"])
+}
+
+test "runs keep their times and ignore what is not needed" {
+    let runs = parse_runs("{\"total_count\":1,\"workflow_runs\":[{\"id\":7,\"name\":null,\"display_title\":\"T\",\"head_branch\":null,\"event\":\"push\",\"status\":\"completed\",\"conclusion\":\"success\",\"workflow_id\":1,\"html_url\":\"u\",\"run_started_at\":\"2027-01-15T08:00:00Z\",\"updated_at\":\"2027-01-15T08:04:05Z\",\"actor\":{\"login\":\"ada\",\"id\":1},\"extra\":[{}]}]}")?
+    assert runs[0].started == STARTED
+    assert duration(runs[0].elapsed(0)) == "4m 05s"
+    assert runs[0].branch() == "-"
+}
+
+test "the job progress names the running step" {
+    let p = parse_jobs("{\"jobs\":[{\"name\":\"build\",\"status\":\"completed\"},{\"name\":\"deploy\",\"status\":\"in_progress\",\"steps\":[{\"name\":\"Checkout\",\"status\":\"completed\"},{\"name\":\"Push image\",\"status\":\"in_progress\"}]}]}")?
+    assert p == JobProgress { done: 1, total: 2, current: .Some("deploy › Push image") }
+}
+
+test "overviews skip repositories without access" {
+    let found = parse_overviews(["acme/web", "acme/secret"], "{\"data\":{\"r0\":{\"pullRequests\":{\"totalCount\":3},\"issues\":{\"totalCount\":0},\"latestRelease\":{\"tagName\":\"v1\",\"url\":\"u\"}},\"r1\":null},\"errors\":[{\"message\":\"no\"}]}")?
+    assert found.len() == 1
+    assert found.get("acme/web")?.pulls == 3
+    assert found.get("acme/web")?.release == Option.Some(Release { tag_name: "v1", url: "u" })
+    assert (try parse_overviews([], "{\"data\":null,\"errors\":[{\"message\":\"no\"}]}")).is_err()
+}
+
+test "accounts come from the gh status" {
+    assert parse_accounts("{\"hosts\":{\"github.com\":[{\"login\":\"ada\",\"active\":true},{\"login\":\"ken\"}]}}") == ["ada", "ken"]
+    assert parse_accounts("").is_empty()
+}
+
+test "a checkout has its branch, distance and changes" {
+    let c = parse_checkout("/w", "# branch.oid abc\n# branch.head main\n# branch.ab +1 -4\n1 .M a.rs\n? b.rs\n")
+    assert c == Checkout { path: "/w", branch: "main", ahead: 1, behind: 4, changes: 2 }
+}
+
+test "ended and missed runs are reported once" {
+    let before: Vec<Run> = [run(1, "completed", "success", 1), run(2, "in_progress", "", 0)]
+    let after: Vec<Run> = [run(4, "queued", "", 0), run(3, "completed", "failure", 1), run(2, "completed", "success", 1), run(1, "completed", "success", 1)]
+    assert [r.id for r in newly_finished(before, after)] == [3, 2]
+    assert newly_finished(after, after).is_empty()
+    assert newly_finished([], after).is_empty()
+}
+
+priv fn store(runs: Vec<Run>) -> Store {
+    Store { settings: Settings { repos: ["a/b"] }, repos: [Repo { name: "a/b", runs: runs.clone(), loaded: true }] }
+}
+
+test "a repository shows active runs, then the latest" {
+    let failed = run(2, "completed", "failure", 1)
+    let passed = run(1, "completed", "success", 1)
+    assert store([failed, passed.clone()]).repo_state(0) == Option.Some(RunState.Failure)
+    let s = store([passed, run(3, "queued", "", 0)])
+    assert s.repo_state(0) == Option.Some(RunState.Running)
+    assert s.overall() == Option.Some(RunState.Running)
+    assert s.all_runs() == [(0, 1), (0, 0)]
+    assert store([]).repo_state(0).is_none()
+}
+
+test "polling slows down when the quota runs low" {
+    let quota = Quota { limit: 5000, remaining: 4000, reset: 100 }
+    assert poll_interval(true, .Some(quota), Settings {}, 0) == 10
+    assert poll_interval(false, .Some(quota), Settings {}, 0) == 30
+    quota.remaining = 400
+    assert poll_interval(true, .Some(quota), Settings {}, 0) == LOW_QUOTA_SECS
+    assert poll_interval(true, .Some(quota), Settings {}, 200) == 10
+}
+
+test "repositories with the same problem share a line" {
+    let s = Store { error: "general", repos: [Repo { name: "a/x", error: "no" }, Repo { name: "a/y" }, Repo { name: "a/z", error: "no" }] }
+    assert s.problems() == ["general", "x, z: no"]
+}
+
+test "progress stops before the end" {
+    assert progress(120, 240) == 0.5
+    assert progress(540, 240) == 0.95
+    assert progress(0, 0) == 0.0
+}
+
+test "the token field hides the token and keeps its edits" {
+    assert masked("abc") == "•••"
+    assert unmasked("", "ghp_1") == "ghp_1"
+    assert unmasked("abc", "•••d") == "abcd"
+    assert unmasked("abc", "•X••") == "aXbc"
+    assert unmasked("abc", "••") == ""
+}
+
+/// Types in a field of the settings page and presses Enter.
+priv fn typed_at(mut a: App, text: str, field: u64) -> u64 needs { Mac, std.sys.Clock } {
+    let entered: u64 = 0
+    let w = ui.Scene.open<Msg>(1024, 464.0, 1600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) })
+    let id = w.slab.v.fields[field].id
+    let events: Vec<ui.Input> = [.Focus { id }]
+    for ch in text.chars() { events.push(.Key { key: .Char { ch } }) }
+    events.push(.Key { key: .Enter })
+    for event in events {
+        w.input_with(mut a, event, { a, mut v => draw(a, mut v) }, { mut a, move msg, move c =>
+            match move msg {
+                .RepoText(value) => a.form.repo = value
+                .TokenText(value) => a.form.token = unmasked(a.form.token, value)
+                .AddRepo | .SaveToken => entered += 1
+                _ => {}
+            }
+            move c
+        })
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, { a, mut v => draw(a, mut v) })
+    }
+    entered
+}
+
+test "typing a repository and pressing Enter adds it" {
+    provide { Mac, std.sys.Clock.Fixed } {
+        let a = App { open: true, settings_page: true }
+        assert typed_at(mut a, "acme/web", 0) == 1
+        assert a.form.repo == "acme/web"
+    }
+}
+
+test "a token typed over its dots is kept whole" {
+    provide { Mac, std.sys.Clock.Fixed } {
+        let a = App { open: true, settings_page: true }
+        a.store.settings.auth = Auth.Token.json()
+        a.store.settings.repos = ["a/b"]
+        assert typed_at(mut a, "ghp_12", 1) == 1
+        assert a.form.token == "ghp_12"
+    }
+}

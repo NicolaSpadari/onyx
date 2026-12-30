@@ -1,0 +1,154 @@
+/// Colors, sizes and the small controls shared by the pages.
+namespace onyx
+
+@derive(Copy)
+pub struct Look {
+    pub rem: f32
+    pub bg: ui.Color
+    pub card: ui.Color
+    pub hover: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub danger: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
+    pub info: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Look.of(scale: Scale, dark: bool) -> Look {
+    let rem = scale.font_size()
+    if dark {
+        Look {
+            rem, bg: rgb(0x0a0a0a), card: rgb(0x0d0d0d), hover: rgb(0x212121), border: rgb(0x282828), text: rgb(0xfafafa)
+            muted: rgb(0xa1a1a1), danger: rgb(0xf87171), success: rgb(0x4ade80), warning: rgb(0xfacc15), info: rgb(0x22d3ee)
+        }
+    } else {
+        Look {
+            rem, bg: rgb(0xffffff), card: rgb(0xfafafa), hover: rgb(0xededed), border: rgb(0xe0e0e0), text: rgb(0x0a0a0a)
+            muted: rgb(0x6b6b6b), danger: rgb(0xdc2626), success: rgb(0x16a34a), warning: rgb(0xb7791f), info: rgb(0x0891b2)
+        }
+    }
+}
+
+/// Padding in multiples of the font size.
+pub fn Look.pad(l: Look, x: f32, y: f32) -> ui.Insets { ui.Insets.xy(x * l.rem, y * l.rem) }
+
+pub fn Look.body(l: Look) -> ui.Font { ui.Font.sized(0.875 * l.rem, ui.FACE_REGULAR) }
+pub fn Look.strong(l: Look) -> ui.Font { ui.Font.sized(0.875 * l.rem, ui.FACE_SEMIBOLD) }
+pub fn Look.small(l: Look) -> ui.Font { ui.Font.sized(0.75 * l.rem, ui.FACE_REGULAR) }
+
+pub fn write(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, color: ui.Color) {
+    let style = v.style(ui.Style { font, color: .Some(color) })
+    v.text(key, text, style)
+}
+
+pub fn hint(mut v: ui.View<Msg>, l: Look, key: str, text: str) { write(mut v, key, text, l.small(), l.muted) }
+
+/// The start of `text` that fits in `width`, with an ellipsis when something is missing.
+pub fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let low: u64 = 0
+    let high = text.len()
+    while low < high {
+        let middle = (low + high + 1) / 2
+        let cut = text.floor_char_boundary(middle)
+        if v.measure_text("${text[..cut]}…", font) <= width { low = middle } else { high = middle - 1 }
+    }
+    "${text[..text.floor_char_boundary(low)]}…"
+}
+
+pub fn symbol(mut v: ui.View<Msg>, l: Look, key: str, name: str, color: ui.Color) {
+    v.system_symbol(key, name, l.rem, 0.85 * l.rem, 0, .Color { color })
+    v.decorative()
+}
+
+priv fn spinner(mut v: ui.View<Msg>, l: Look, key: str, color: ui.Color) {
+    v.row(key, ui.Box { w: .Fixed { pt: l.rem }, h: .Fixed { pt: l.rem }, align: .Center, justify: .Center }) { mut v =>
+        ui.kit.spinner(mut v, "arc", 0.8 * l.rem, color)
+    }
+}
+
+pub fn state_symbol(mut v: ui.View<Msg>, l: Look, key: str, state: Option<RunState>) {
+    let (name, color) = match state {
+        .Some(.Running) => {
+            spinner(mut v, l, key, l.info)
+            return
+        }
+        .Some(.Queued) => ("clock", l.warning)
+        .Some(.Failure) => ("xmark.circle", l.danger)
+        .Some(.Success) => ("checkmark.circle", l.success)
+        .Some(.Neutral) => ("slash.circle", l.muted)
+        .None => ("circle", l.muted)
+    }
+    symbol(mut v, l, key, name, color)
+}
+
+/// What a control shows and says. Without a `label` it is an icon, and `about` names it.
+pub struct Control {
+    pub icon: str = ""
+    pub label: str = ""
+    pub about: str = ""
+    pub selected: bool = false
+    pub outlined: bool = false
+    pub busy: bool = false
+    pub ink: Option<ui.Color> = .None
+}
+
+/// Only a real button carries a name that is not on screen, so the drawing goes on top of it.
+priv fn icon_control(mut v: ui.View<Msg>, l: Look, key: str, c: Control, move msg: Msg) needs { Mac } {
+    let side = ui.Sizing.fixed(1.5 * l.rem)
+    let ink = c.ink ?? l.text
+    v.stack(key, ui.Box { w: side, h: side }) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR), pad: ui.Insets.zero(), radius: 0.3 * l.rem
+            bg: .Some(if c.selected { l.hover } else { ui.Color.clear() })
+            hover_bg: .Some(if c.ink.is_some() { ink.with_alpha(0.15) } else { l.hover })
+        })
+        v.button_box("action", c.about, .Fill, .Fill, style, move msg)
+        if c.selected { v.describe(ui.SELECTED, "") }
+        if v.is_hovered(v.last_id()) { Mac.hint(c.about) }
+        v.row("drawing", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if c.busy { spinner(mut v, l, "busy", ink) } else { symbol(mut v, l, "symbol", c.icon, ink) }
+        }
+    }
+}
+
+pub fn control(mut v: ui.View<Msg>, l: Look, key: str, c: Control, move msg: Msg) needs { Mac } {
+    if c.label.is_empty() {
+        icon_control(mut v, l, key, c, move msg)
+        return
+    }
+    let style = v.style(ui.Style {
+        pad: if c.outlined { l.pad(0.5, 0.0) } else { l.pad(0.3, 0.0) }
+        radius: 0.3 * l.rem
+        bg: .Some(if c.selected { l.hover } else { ui.Color.clear() })
+        hover_bg: .Some(l.hover)
+        border_w: if c.outlined { 1.0 } else { 0.0 }
+        border: .Some(l.border)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 1.5 * l.rem }, align: .Center, gap: 0.25 * l.rem, style }) { mut v =>
+        v.on_click(move msg)
+        if c.selected { v.describe(ui.SELECTED, "") }
+        if v.is_hovered(v.scope_id()) { Mac.hint(c.about) }
+        if !c.icon.is_empty() { symbol(mut v, l, "icon", c.icon, l.text) }
+        write(mut v, "label", c.label, if c.outlined { l.body() } else { ui.Font.sized(0.75 * l.rem, ui.FACE_MEDIUM) }, l.text)
+    }
+}
+
+pub fn toggle(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let (w, h) = (1.75 * l.rem, l.rem)
+    let track = v.style(ui.Style { bg: .Some(if on { l.text } else { l.border }), corners: .Capsule, pad: ui.Insets.xy(2.0, 2.0) })
+    let thumb = v.style(ui.Style { bg: .Some(if on { l.bg } else { l.muted }), corners: .Circle })
+    v.row(key, ui.Box { align: .Center, gap: 0.5 * l.rem }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        v.row("track", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+            v.rect("thumb", ui.Box { w: .Fixed { pt: h - 4.0 }, h: .Fixed { pt: h - 4.0 }, style: thumb })
+        }
+        write(mut v, "label", label, l.body(), l.text)
+    }
+}

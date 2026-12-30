@@ -1,5 +1,5 @@
 // Draws the app icon: swift script/icon.swift <out.iconset>
-// The menu bar glyph (Lucide `circle-dot`) with the background and proportions of the Bolt icon.
+// The menu bar glyph (Lucide `circle-dot`) on red, to tell it from Onyx.
 import AppKit
 
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -19,15 +19,15 @@ func draw(_ context: CGContext) {
     context.addPath(CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
                            cornerWidth: 186, cornerHeight: 186, transform: nil))
     context.clip()
-    let slate = [color(0x484D56), color(0x22262D), color(0x101216)] as CFArray
-    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: slate, locations: nil)!
+    let red = [color(0xF0524F), color(0xB3261E), color(0x5E0F0B)] as CFArray
+    let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: red, locations: nil)!
     context.drawLinearGradient(gradient, start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 100), options: [])
     context.restoreGState()
 
     // One unit of the 24-unit Lucide grid.
     let unit: CGFloat = 560 / 24
-    context.setStrokeColor(color(0xACB2BE))
-    context.setFillColor(color(0xACB2BE))
+    context.setStrokeColor(color(0xFFE3E0))
+    context.setFillColor(color(0xFFE3E0))
     context.setLineWidth(2 * unit)
     context.strokeEllipse(in: circle(10 * unit))
     context.fillEllipse(in: circle(2 * unit))

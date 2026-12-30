@@ -1,0 +1,300 @@
+namespace onyx
+
+const HISTORY: u64 = 20
+const RECENT_RUNS: u64 = 40
+/// Panel size in multiples of the font size.
+const WIDTH: f32 = 29.0
+const HEIGHT: f32 = 42.0
+
+pub struct App {
+    pub store: Store = Store {}
+    pub open: bool = false
+    pub settings_page: bool = false
+    /// Counts the openings: each one starts from the top.
+    pub opening: u64 = 0
+    /// The panel closes when it loses the focus, once it had it.
+    pub focused: bool = false
+    pub closed_at: u64 = 0
+    pub frame: Frame = Frame { w: 0.0, h: 0.0 }
+    pub dark: bool = true
+    /// Light also on a dark system.
+    pub light: bool = false
+    /// Stays open without the focus, for screenshots.
+    pub pinned: bool = false
+    pub form: Form = Form {}
+}
+
+pub fn App.look(a: App) -> Look { Look.of(a.store.settings.scale, a.dark) }
+
+pub fn panel_frame(scale: Scale) -> Frame needs { Mac } {
+    let unit = scale.font_size().to_f64()
+    let frame = Frame { w: WIDTH.to_f64() * unit, h: HEIGHT.to_f64() * unit }
+    Mac.place(mut frame)
+    frame
+}
+
+priv fn line(mut v: ui.View<Msg>, l: Look, key: str) {
+    let style = v.style(ui.Style { bg: .Some(l.border) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style })
+}
+
+pub fn draw(a: App, mut v: ui.View<Msg>) needs { Mac, std.sys.Clock } {
+    // Hidden: nothing to animate.
+    if !a.open { return }
+    let l = a.look()
+    Mac.hint("")
+    let root = v.style(ui.Style { bg: .Some(l.bg), border_w: 1.0, border: .Some(l.border) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        title_bar(a, l, mut v)
+        line(mut v, l, "top")
+        error_bar(a.store, l, mut v)
+        v.scroll("body-${a.opening}-${a.settings_page}", ui.Box { h: .Fill }) { mut v =>
+            if a.settings_page { preferences(a, l, mut v) } else { body(a.store, l, mut v) }
+        }
+        line(mut v, l, "bottom")
+        footer(a.store, l, mut v)
+    }
+}
+
+priv fn title_bar(a: App, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let s = a.store
+    let failed: u64 = 0
+    let refreshing = s.repos.len() > 0
+    for i in 0..s.repos.len() {
+        if s.repo_state(i) is .Some(.Failure) { failed += 1 }
+        if !s.repos[i].requested { refreshing = false }
+    }
+    let active = s.active_count()
+    let summary = if active == 0 && failed == 0 { "All quiet" } else if active == 0 { "$failed failing" }
+        else if failed == 0 { "$active in progress" } else { "$active in progress, $failed failing" }
+    v.row("header", ui.Box { align: .Center, gap: 0.25 * l.rem, pad: l.pad(1.0, 0.75) }) { mut v =>
+        v.col("name", ui.Box { gap: 0.35 * l.rem }) { mut v =>
+            write(mut v, "title", "Onyx", l.strong(), l.text)
+            hint(mut v, l, "summary", summary)
+        }
+        let views: [(Layout, str, str); 3] = [
+            (.Cards, "Cards", "square.grid.2x2"), (.List, "List", "list.bullet"), (.Runs, "All runs", "waveform.path.ecg"),
+        ]
+        for (view, name, icon) in views {
+            control(mut v, l, name, Control { icon: icon.clone(), about: name.clone(), selected: !a.settings_page && s.settings.view == view }, .Show(view))
+        }
+        control(mut v, l, "refresh", Control { icon: "arrow.clockwise", about: "Fetch every repository now", busy: refreshing }, .Refresh)
+        control(mut v, l, "settings", Control { icon: "gearshape", about: "Settings", selected: a.settings_page }, .FlipPage)
+    }
+}
+
+priv fn error_bar(s: Store, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let problems = s.problems()
+    if problems.is_empty() { return }
+    let style = v.style(ui.Style { bg: .Some(l.danger), pad: l.pad(1.0, 0.5) })
+    v.row("errors", ui.Box { gap: 0.5 * l.rem, style }) { mut v =>
+        symbol(mut v, l, "icon", "exclamationmark.triangle", l.bg)
+        v.col("texts", ui.Box { gap: 0.25 * l.rem }) { mut v =>
+            for i in 0..problems.len() {
+                v.row_ix(i, ui.Box {}) { mut v => write(mut v, "text", problems[i], ui.Font.sized(0.75 * l.rem, ui.FACE_MEDIUM), l.bg) }
+            }
+        }
+        if !s.error.is_empty() {
+            control(mut v, l, "dismiss", Control { icon: "xmark", about: "Dismiss", ink: .Some(l.bg) }, .Dismiss)
+        }
+    }
+}
+
+priv fn footer(s: Store, l: Look, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    v.row("footer", ui.Box { pad: l.pad(1.0, 0.5) }) { mut v =>
+        hint(mut v, l, "updated", if s.updated is .Some(at) { "Updated ${clock(at, true)}" } else { " " })
+        v.space()
+        if s.settings.features.quota && s.quota is .Some(q) {
+            hint(mut v, l, "quota", "API ${q.remaining}/${q.limit}, resets ${clock(q.reset, false)}")
+        }
+    }
+}
+
+priv fn body(s: Store, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    if s.repos.is_empty() {
+        v.row("empty", ui.Box { justify: .Center, pad: l.pad(2.0, 2.0) }) { mut v =>
+            hint(mut v, l, "text", "Add a repository in Settings to start.")
+        }
+        return
+    }
+    match s.settings.view {
+        .Cards => v.col("cards", ui.Box { gap: 0.75 * l.rem, pad: l.pad(0.75, 0.75) }) { mut v =>
+            for i in 0..s.repos.len() { v.col_ix(i, ui.Box {}) { mut v => card(s, i, l, mut v) } }
+        }
+        .List => v.col("list", ui.Box { pad: l.pad(0.5, 0.5) }) { mut v =>
+            for i in 0..s.repos.len() { v.col_ix(i, ui.Box { pad: l.pad(0.5, 0.375) }) { mut v => list_row(s, i, l, mut v) } }
+        }
+        .Runs => v.col("runs", ui.Box { pad: l.pad(0.5, 0.5) }) { mut v =>
+            let runs = s.all_runs()
+            if runs.is_empty() { v.row("none", ui.Box { pad: l.pad(1.0, 1.0) }) { mut v => hint(mut v, l, "text", "No runs to show.") } }
+            for n in 0..std.num.min(runs.len(), RECENT_RUNS) { run_row(s, runs[n].0, runs[n].1, true, 27.0 * l.rem - 2.0, l, mut v) }
+        }
+    }
+}
+
+/// `width` is the room of the row.
+priv fn repo_title(s: Store, i: u64, width: f32, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let repo = s.repos[i].name.clone()
+    let f = s.settings.features
+    let base = "https://github.com/$repo"
+    let links: Vec<(str, str, str, str)> = []
+    if s.overviews.get_view(repo) is .Some(o) {
+        if f.pulls { links.push(("arrow.triangle.pull", "${o.pulls}", "Open pull requests", "$base/pulls")) }
+        if f.issues { links.push(("smallcircle.filled.circle", "${o.issues}", "Open issues", "$base/issues")) }
+        if f.releases && o.release is .Some(r) { links.push(("tag", r.tag_name.clone(), "Latest release", r.url.clone())) }
+    }
+    let small = ui.Font.sized(0.75 * l.rem, ui.FACE_MEDIUM)
+    let room = width - 3.6 * l.rem
+    for link in links { room -= v.measure_text(link.1, small) + 2.4 * l.rem }
+    let font = ui.Font.sized(0.875 * l.rem, ui.FACE_MEDIUM)
+    let name = v.style(ui.Style { font, color: .Some(l.text), hover_color: .Some(l.info) })
+    v.row("title", ui.Box { align: .Center, gap: 0.5 * l.rem }) { mut v =>
+        state_symbol(mut v, l, "state", s.repo_state(i))
+        let shown = fit(mut v, repo_name(repo), font, room)
+        v.text("name", shown, name)
+        v.on_click(.Open("$base/actions"))
+        v.space()
+        for link in links {
+            control(mut v, l, link.2, Control { icon: link.0.clone(), label: link.1.clone(), about: link.2.clone() }, .Open(link.3.clone()))
+        }
+        control(mut v, l, "fetch", Control { icon: "arrow.clockwise", about: "Fetch now", busy: s.repos[i].requested }, .RefreshRepo(i))
+    }
+}
+
+priv fn problem(s: Store, i: u64, l: Look, mut v: ui.View<Msg>) {
+    if !s.repos[i].error.is_empty() { write(mut v, "problem", s.repos[i].error, l.small(), l.danger) }
+}
+
+priv fn local_line(s: Store, i: u64, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    if !s.settings.features.local { return }
+    let .Some(c) = s.locals.get_view(s.repos[i].name) else { return }
+    let text = c.branch.clone()
+    let counts: [(u64, str); 3] = [(c.ahead, "ahead"), (c.behind, "behind"), (c.changes, "changed")]
+    for (count, what) in counts { if count > 0 { text.push(", $count $what") } }
+    control(mut v, l, "local", Control { icon: "arrow.triangle.branch", label: text, about: "Show the local checkout in Finder" }, .Reveal(c.path.clone()))
+}
+
+priv fn card(s: Store, i: u64, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let style = v.style(ui.Style { bg: .Some(l.card), border_w: 1.0, border: .Some(l.border), radius: 0.5 * l.rem, pad: l.pad(0.75, 0.75) })
+    let inner = 26.0 * l.rem - 4.0
+    v.col("card", ui.Box { gap: 0.5 * l.rem, style }) { mut v =>
+        repo_title(s, i, inner, l, mut v)
+        local_line(s, i, l, mut v)
+        problem(s, i, l, mut v)
+        if s.settings.features.runs && !s.repos[i].loaded && s.repos[i].error.is_empty() { hint(mut v, l, "loading", "Loading…") }
+        let runs = s.shown(i)
+        let active = false
+        for n in runs {
+            if s.repos[i].runs[n].is_active() {
+                active = true
+                run_row(s, i, n, false, inner, l, mut v)
+            }
+        }
+        if !active && runs.len() > 0 { run_row(s, i, runs[0], false, inner, l, mut v) }
+        if s.settings.features.history { history(s, i, runs, l, mut v) }
+    }
+}
+
+priv fn list_row(s: Store, i: u64, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let inner = 27.0 * l.rem - 2.0
+    repo_title(s, i, inner, l, mut v)
+    v.col("detail", ui.Box { pad: ui.Insets { left: 1.5 * l.rem, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let runs = s.shown(i)
+        if runs.len() > 0 {
+            let latest = runs[0]
+            for n in runs { if s.repos[i].runs[n].is_active() { latest = n; break } }
+            let run = s.repos[i].runs[latest].clone()
+            let when = if run.is_active() { duration(run.elapsed(s.now)) } else { age(s.now - run.updated) }
+            let text = fit(mut v, "${run.workflow()} · ${run.branch()} · $when", l.small(), inner - 1.5 * l.rem)
+            hint(mut v, l, "run", text)
+        }
+        problem(s, i, l, mut v)
+    }
+}
+
+/// `width` is the room of the row, padding included.
+priv fn run_row(s: Store, i: u64, n: u64, with_repo: bool, width: f32, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let run = s.repos[i].runs[n].clone()
+    let elapsed = run.elapsed(s.now)
+    let timing = duration(elapsed)
+    let expected: Option<i64> = if run.state() is .Running { expected_duration(s.repos[i].runs, run) } else { .None }
+    if expected is .Some(usual) { timing.push(" / ~${duration(usual)}") }
+    let detail = if run.is_active() { run.status.replace("_", " ") } else {
+        let author = if run.actor is .Some(actor) { actor.login.clone() } else { "-" }
+        "${age(s.now - run.updated)} · $author · ${run.display_title}"
+    }
+    if s.repos[i].jobs.get_view(run.id) is .Some(job) && job.current is .Some(current) {
+        detail = "$current (${job.done}/${job.total} jobs)"
+    }
+    let title = if with_repo { "${repo_name(s.repos[i].name)} · ${run.workflow()}" } else { run.workflow() }
+    let style = v.style(ui.Style { pad: l.pad(0.5, 0.375), radius: 0.375 * l.rem, hover_bg: .Some(l.hover) })
+    let inner = width - l.rem
+    v.col("run-${run.id}", ui.Box { gap: 0.45 * l.rem, style }) { mut v =>
+        v.on_click(.Open(run.html_url.clone()))
+        v.row("top", ui.Box { align: .Center, gap: 0.5 * l.rem }) { mut v =>
+            let room = inner - v.measure_text(timing, l.small()) - l.rem
+            if with_repo || run.is_active() {
+                state_symbol(mut v, l, "state", .Some(run.state()))
+                room -= 1.5 * l.rem
+            }
+            let name = fit(mut v, title, l.body(), 0.55 * inner)
+            write(mut v, "title", name, l.body(), l.text)
+            room -= v.measure_text(name, l.body()) + 0.5 * l.rem
+            let branch = fit(mut v, run.branch(), l.small(), room)
+            hint(mut v, l, "branch", branch)
+            v.space()
+            hint(mut v, l, "timing", timing)
+        }
+        let text = fit(mut v, detail, l.small(), inner)
+        hint(mut v, l, "detail", text)
+        if expected is .Some(usual) {
+            let track = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.bg, l.info, 0.2)), corners: .Capsule })
+            let bar = v.style(ui.Style { bg: .Some(l.info), corners: .Capsule })
+            let part = progress(elapsed, usual)
+            v.row("progress", ui.Box { h: .Fixed { pt: 0.25 * l.rem }, style: track }) { mut v =>
+                v.describe_range(part, 0.0, 1.0)
+                v.rect("bar", ui.Box { w: .Fixed { pt: inner * part }, h: .Fill, style: bar })
+            }
+        }
+    }
+}
+
+/// An estimate never reaches the end while the run is still going.
+pub fn progress(elapsed: i64, expected: i64) -> f32 {
+    std.num.min(elapsed.to_f32() / std.num.max(expected, 1).to_f32(), 0.95)
+}
+
+/// Durations of the latest finished runs, oldest first, with their success rate.
+priv fn history(s: Store, i: u64, shown: Vec<u64>, l: Look, mut v: ui.View<Msg>) {
+    let ended: Vec<(RunState, i64)> = []
+    for n in shown {
+        if s.repos[i].runs[n].is_active() || ended.len() == HISTORY { continue }
+        ended.push((s.repos[i].runs[n].state(), s.repos[i].runs[n].elapsed(0)))
+    }
+    if ended.len() < 2 { return }
+    let (longest, total, passed, failed) = (1i64, 0i64, 0u64, 0u64)
+    for (state, seconds) in ended {
+        longest = std.num.max(longest, seconds)
+        total += seconds
+        if state is .Success { passed += 1 }
+        if state is .Failure { failed += 1 }
+    }
+    let summary = "avg ${duration(total / ended.len().to_i64())}"
+    if passed + failed > 0 { summary.push(" · ${passed * 100 / (passed + failed)}% passed") }
+    v.row("history", ui.Box { align: .End, gap: 0.75 * l.rem, pad: l.pad(0.5, 0.0) }) { mut v =>
+        v.row("bars", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .End, gap: 2.0 }) { mut v =>
+            for back in 0..ended.len() {
+                let (state, seconds) = ended[ended.len() - 1 - back]
+                let color = match state {
+                    .Success => l.success
+                    .Failure => l.danger
+                    _ => l.muted
+                }
+                let style = v.style(ui.Style { bg: .Some(color), radius: 1.0 })
+                let h = std.num.max(seconds.to_f32() / longest.to_f32() * 20.0, 3.0)
+                v.row_ix(back, ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: h }, style }) { mut _v => {} }
+            }
+        }
+        hint(mut v, l, "summary", summary)
+    }
+}

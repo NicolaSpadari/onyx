@@ -1,0 +1,52 @@
+namespace onyx
+
+pub fn cursor(w: ui.Scene<Msg>) -> ui.PointerCursor {
+    let id = w.hovered()
+    if id.is_none() { return .Default }
+    for f in w.slab.v.fields.view_of() { if f.id == id { return .Text } }
+    .Pointer
+}
+
+/// Where a mouse selection started.
+@derive(Copy)
+pub struct Grab { id: ui.Id = ui.Id.none(), anchor: u64 = 0, x: f32 = 0.0, at_ns: u64 = 0, held: bool = false }
+
+/// `ui` places the caret on a click but does not select while dragging. Says whether to redraw.
+pub fn select_text(mut w: ui.Scene<Msg>, mut g: Grab, now_ns: u64) -> bool {
+    let id = w.pressed()
+    let field = false
+    for f in w.slab.v.fields.view_of() { if f.id == id { field = true } }
+    if id.is_none() || !field { g.held = false; return false }
+    let x = w.eph.pointer_x
+    let caret: u64 = if w.eph.caret is .Some(c) { c.at.to_u64() } else { 0 }
+    if !g.held {
+        let twice = g.id == id && now_ns - g.at_ns < 400_000_000 && (x - g.x).abs() < 4.0
+        g = Grab { id, anchor: caret, x, at_ns: now_ns, held: true }
+        if !twice { return false }
+        let .Some((from, len)) = ui.engine.current_span(w, id) else { return false }
+        let bytes = w.slab.v.decl.bytes.slice(from.to_u64(), from.to_u64() + len.to_u64())
+        let text = std.text.from_utf8(bytes) ?? ""
+        return ui.engine.sync_field_eph(mut w, id, ui.field_run(text, caret))
+    }
+    if x == g.x { return false }
+    g.x = x
+    let _ = ui.engine.place_field_hit(mut w, id, x, .None)
+    let head: u64 = if w.eph.caret is .Some(c) { c.at.to_u64() } else { 0 }
+    ui.engine.sync_field_eph(mut w, id, ui.doc.Selection { anchor: g.anchor, caret: head })
+}
+
+/// `ui` never changes the cursor by itself, nor tells when the focus moves: `true` is for that.
+pub fn follow_mouse(mut r: ui.app.Runner<u8, Msg>, mut g: Grab, mut focus: ui.Id) -> bool needs { ui.WindowHost } {
+    let moved = false
+    let .Some(slot) = r.find_slot(0) else { return false }
+    let now = r.now_ns()
+    if r.take_slot(slot) is .Some(w) {
+        if select_text(mut w.session.scene, mut g, now) { w.session.scene.invalidate() }
+        let _ = w.sh.set_cursor(cursor(w.session.scene))
+        let now_focused = w.session.scene.focused()
+        moved = now_focused != focus
+        focus = now_focused
+        r.restore_slot(slot, move w)
+    }
+    moved
+}

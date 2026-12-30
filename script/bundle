@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Builds and signs dist/Onyx.app, then packs it as dist/Onyx.dmg and dist/Onyx.app.zip.
+# Builds and signs dist/Onyx.app, then packs it as a .dmg and a .zip next to it.
 # With --install, also replaces /Applications/Onyx.app and starts it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-app=dist/Onyx.app
+version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+app="dist/Onyx.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/onyx "$app/Contents/MacOS/onyx"
+"$HOME/.blood/bin/blood" build -o "$app/Contents/MacOS/onyx"
 cp assets/onyx.icns "$app/Contents/Resources/onyx.icns"
 cp LICENSE "$app/Contents/Resources/"
-./script/licenses > "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
+cat "$HOME"/.blood/default/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} > "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -25,7 +24,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -36,17 +35,17 @@ identity=$(security find-identity -v -p codesigning | awk 'NR == 1 && $2 ~ /^[0-
 codesign --force --options runtime --sign "${identity:--}" "$app"
 codesign --verify --strict "$app"
 
-ditto -c -k --keepParent "$app" dist/Onyx.app.zip
+ditto -c -k --keepParent "$app" "$app.zip"
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
 cp -R "$app" "$staging/"
 ln -s /Applications "$staging/Applications"
-hdiutil create -quiet -volname Onyx -srcfolder "$staging" -format UDZO -ov dist/Onyx.dmg
+hdiutil create -quiet -volname "Onyx" -srcfolder "$staging" -format UDZO -ov "dist/Onyx.dmg"
 echo "$app $version"
 
 if [[ ${1:-} == --install ]]; then
   pkill -x onyx || true
-  rm -rf /Applications/Onyx.app
+  rm -rf "/Applications/Onyx.app"
   cp -R "$app" /Applications/
-  open /Applications/Onyx.app
+  open "/Applications/Onyx.app"
 fi

@@ -1,0 +1,43 @@
+namespace onyx
+
+/// Screen coordinates start from the bottom left.
+@derive(Copy)
+@repr(C)
+pub struct Frame { x: f64 = 0.0, y: f64 = 0.0, w: f64, h: f64 }
+
+/// Functions that return a size leave a text for `copy`.
+pub extern service Mac {
+    fn start() -> i32 = "onyx_start"
+    fn next() -> u32 = "onyx_next"
+    fn event_ident() -> u64 = "onyx_event_ident"
+    fn event_status() -> i64 = "onyx_event_status"
+    fn event_body() -> u64 = "onyx_event_body"
+    fn event_header(name: [u8]) -> u64 = "onyx_event_header"
+    fn copy(mut out: [u8]) = "onyx_copy"
+    fn tray(state: u32, active: u64) = "onyx_tray"
+    fn place(mut frame: Frame) = "onyx_place"
+    fn dark() -> bool = "onyx_dark"
+    fn fetch(url: [u8], token: [u8], etag: [u8], body: [u8]) -> u64 = "onyx_fetch"
+    fn run(line: [u8]) -> u64 = "onyx_run"
+    fn notify(title: [u8], body: [u8], url: [u8]) = "onyx_notify"
+    fn open(url: [u8]) = "onyx_open"
+    fn reveal(path: [u8]) = "onyx_reveal"
+    fn save_token(token: [u8]) -> u64 = "onyx_save_token"
+    fn load_token() -> u64 = "onyx_load_token"
+    fn login_enabled() -> bool = "onyx_login_enabled"
+    fn set_login(enabled: bool) -> u64 = "onyx_set_login"
+    fn hint(text: [u8]) = "onyx_hint"
+    fn show_hint() = "onyx_show_hint"
+}
+
+pub const MENU: u32 = 1
+pub const ANSWER: u32 = 2
+
+pub fn taken(size: u64) -> str needs { Mac } {
+    if size == 0 { return "" }
+    let bytes = Vec.filled<u8>(size, 0)
+    Mac.copy(mut bytes)
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn header(name: str) -> str needs { Mac } { taken(Mac.event_header(name)) }

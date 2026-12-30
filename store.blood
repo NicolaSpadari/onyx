@@ -1,0 +1,503 @@
+namespace onyx
+
+const OVERVIEW_SECS: i64 = 120
+const RECONNECT_SECS: i64 = 30
+const LOW_QUOTA_SECS: i64 = 120
+
+pub struct Repo {
+    pub name: str
+    pub runs: Vec<Run> = []
+    pub jobs: Map<u64, JobProgress> = Map.new()
+    pub loaded: bool = false
+    pub error: str = ""
+    /// Asked by the user and not answered yet.
+    pub requested: bool = false
+    due: i64 = 0
+    fetching: bool = false
+    /// The answer being put together: runs first, then the jobs of each active run.
+    next_runs: Vec<Run> = []
+    next_jobs: Map<u64, JobProgress> = Map.new()
+    waiting: u64 = 0
+}
+
+/// What an answer is for.
+pub enum Want {
+    GhToken
+    Accounts
+    Runs { repo: str }
+    Jobs { repo: str, run: u64 }
+    Overviews { repos: Vec<str> }
+    Local { repo: str, path: str }
+}
+
+struct Pending { ident: u64, want: Want }
+struct Cached { etag: str, body: str }
+
+pub struct Store {
+    pub settings: Settings = Settings {}
+    pub now: i64 = 0
+    pub repos: Vec<Repo> = []
+    pub overviews: Map<str, Overview> = Map.new()
+    pub locals: Map<str, Checkout> = Map.new()
+    pub accounts: Vec<str> = []
+    /// Failure of the last action, empty without one.
+    pub error: str = ""
+    pub updated: Option<i64> = .None
+    pub quota: Option<Quota> = .None
+    /// Version of the settings file already applied.
+    file_version: Option<i64> = .None
+    file_error: str = ""
+    overview_error: str = ""
+    /// Empty until connected.
+    token: str = ""
+    connecting: bool = false
+    connect_due: i64 = 0
+    overview_due: i64 = 0
+    blocked_until: i64 = 0
+    pending: Vec<Pending> = []
+    cache: Map<str, Cached> = Map.new()
+}
+
+pub fn Store.find(s: Store, repo: str) -> Option<u64> {
+    for i in 0..s.repos.len() { if s.repos[i].name == repo { return .Some(i) } }
+    .None
+}
+
+fn Store.expect(mut s: Store, ident: u64, move want: Want) { s.pending.push(Pending { ident, want }) }
+
+fn wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+// Settings
+
+/// Repositories follow the order of the settings and keep what is already known.
+fn Store.sync_repos(mut s: Store) {
+    let old = std.mem.take(mut s.repos)
+    for name in s.settings.repos {
+        let at = old.len()
+        for i in 0..old.len() { if old[i].name == name { at = i } }
+        s.repos.push(old.swap_remove(at) ?? Repo { name: name.clone() })
+    }
+}
+
+/// Picks up edits made to the settings file. An invalid file leaves the current settings.
+pub fn Store.reload(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let version = settings_version()
+    if version is .None || version == s.file_version { return }
+    s.file_version = version
+    let loaded = load_settings() catch { Refused { why } => {
+        s.file_error = "settings.json: $why"
+        return
+    } }
+    s.file_error = ""
+    s.apply(move loaded)
+}
+
+fn Store.apply(mut s: Store, move settings: Settings) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if settings == s.settings { return }
+    let before = std.mem.replace(mut s.settings, move settings)
+    s.sync_repos()
+    if s.settings.auth != before.auth {
+        s.reconnect()
+    } else if s.settings.view == before.view {
+        s.refresh()
+    }
+}
+
+/// Applies and saves a change made in the app.
+pub fn Store.change(mut s: Store, move settings: Settings) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if settings == s.settings { return }
+    settings.save() catch { Refused { why } => s.error = "settings not saved: $why" }
+    s.file_version = settings_version()
+    s.apply(move settings)
+}
+
+/// The settings to edit, or `None` while the file needs a fix: saving would destroy the edits in it.
+pub fn Store.draft(mut s: Store) -> Option<Settings> needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.reload()
+    if s.file_error.is_empty() { .Some(s.settings.clone()) } else { .None }
+}
+
+/// Opens the settings file, with every option in it.
+pub fn Store.edit_file(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.reload()
+    s.error = ""
+    if s.file_error.is_empty() { s.settings.save() catch { Refused { why } => s.error = why } }
+    s.file_version = settings_version()
+    let _ = Mac.run("/usr/bin/open\n-t\n${settings_path()}")
+}
+
+pub fn Store.save_token(mut s: Store, token: str) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let failure = taken(Mac.save_token(token))
+    if !failure.is_empty() {
+        s.error = "token not saved: $failure"
+        return
+    }
+    if s.settings.login() is .Token { s.reconnect(); return }
+    if s.draft() is .Some(settings) {
+        settings.auth = Auth.Token.json()
+        s.change(move settings)
+    }
+}
+
+// Connection
+
+/// Apps started from Finder do not inherit the shell PATH.
+fn gh(arguments: str) -> u64 needs { Mac, std.sys.Fs } {
+    let path = if std.sys.Fs.exists("/opt/homebrew/bin/gh") ?? false { "/opt/homebrew/bin/gh" } else { "/usr/local/bin/gh" }
+    Mac.run("$path\n$arguments")
+}
+
+pub fn Store.ask_accounts(mut s: Store) needs { Mac, std.sys.Fs } {
+    s.expect(gh("auth\nstatus\n--json\nhosts"), .Accounts)
+}
+
+fn Store.reconnect(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    // Answers for the previous login no longer matter.
+    s.pending.retain { p => p.want is .Accounts | .Local { .. } }
+    for repo in mut s.repos {
+        repo.fetching = false
+        repo.requested = false
+    }
+    s.token = ""
+    s.cache = Map.new()
+    s.quota = .None
+    s.blocked_until = 0
+    s.connect()
+}
+
+fn Store.connect(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.connect_due = s.now + RECONNECT_SECS
+    match s.settings.login() {
+        .Token => {
+            let token = taken(Mac.load_token())
+            if token.is_empty() { s.error = "no token saved: add one in Settings" } else { s.connected(token) }
+        }
+        .Gh(user) => {
+            s.connecting = true
+            let who = if user is .Some(name) { "\n--user\n$name" } else { "" }
+            s.expect(gh("auth\ntoken\n--hostname\ngithub.com$who"), .GhToken)
+        }
+    }
+}
+
+fn Store.connected(mut s: Store, token: str) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.token = token.clone()
+    s.error = ""
+    s.refresh()
+}
+
+// Polling
+
+pub fn Store.refresh(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.now = wall()
+    for repo in mut s.repos {
+        repo.due = 0
+        repo.requested = s.settings.features.runs && !s.token.is_empty()
+    }
+    s.overview_due = 0
+    s.connect_due = 0
+    s.tick()
+}
+
+pub fn Store.refresh_repo(mut s: Store, i: u64) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.repos[i].due = 0
+    s.repos[i].requested = s.settings.features.runs && !s.token.is_empty()
+    s.overview_due = 0
+    s.tick()
+}
+
+pub fn Store.tick(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    s.now = wall()
+    if s.token.is_empty() {
+        if !s.connecting && s.connect_due <= s.now { s.connect() }
+        return
+    }
+    if s.overview_due <= s.now {
+        s.overview_due = s.now + OVERVIEW_SECS
+        s.fetch_overviews()
+        s.fetch_locals()
+    }
+    if !s.settings.features.runs { return }
+    for i in 0..s.repos.len() {
+        if s.repos[i].fetching || s.repos[i].due > s.now { continue }
+        s.repos[i].fetching = true
+        let repo = s.repos[i].name.clone()
+        s.get(runs_path(repo), .Runs { repo: repo.clone() }) catch { Refused { why } => s.finish(repo, why) }
+    }
+}
+
+/// `ONYX_API` points to the fake GitHub of `script/demo`; the token never leaves this Mac that way.
+fn api() -> str needs { std.sys.Env } {
+    let other = std.sys.Env.var("ONYX_API") ?? ""
+    if other.starts_with("http://127.0.0.1:") { other } else { "https://api.github.com" }
+}
+
+fn runs_path(repo: str) -> str { "/repos/$repo/actions/runs?per_page=30&exclude_pull_requests=true" }
+fn jobs_path(repo: str, run: u64) -> str { "/repos/$repo/actions/runs/$run/jobs?per_page=100" }
+
+fn Store.check_block(s: Store) needs { std.sys.Clock } fails { Refused } {
+    if s.blocked_until > s.now { fail Refused { why: "rate limited until ${clock(s.blocked_until, false)}" } }
+}
+
+/// Conditional GET: GitHub does not charge a 304 to the hourly quota.
+fn Store.get(mut s: Store, path: str, move want: Want) needs { Mac, std.sys.Clock, std.sys.Env } fails { Refused } {
+    s.check_block()?
+    let etag = if s.cache.get_view(path) is .Some(cached) { cached.etag.clone() } else { "" }
+    s.expect(Mac.fetch("${api()}$path", s.token, etag, ""), move want)
+}
+
+fn Store.fetch_overviews(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env } {
+    let f = s.settings.features
+    if s.settings.repos.is_empty() || !(f.pulls || f.issues || f.releases) { return }
+    s.check_block() catch { Refused { why } => {
+        s.overview_error = "pull requests and issues: $why"
+        return
+    } }
+    let repos = s.settings.repos.clone()
+    s.expect(Mac.fetch("${api()}/graphql", s.token, "", overviews_query(repos)), .Overviews { repos })
+}
+
+/// State of the checkouts named like the repositories. Never touches the network.
+fn Store.fetch_locals(mut s: Store) needs { Mac, std.sys.Env } {
+    let root = s.settings.local_root.clone()
+    if !s.settings.features.local || root.is_empty() { return }
+    if root.starts_with("~/") { root = "${home()}/${root[2..]}" }
+    for repo in s.settings.repos.clone() {
+        let path = "$root/${repo_name(repo)}"
+        let ident = Mac.run("/usr/bin/git\n--no-optional-locks\n-C\n$path\nstatus\n--porcelain=v2\n--branch")
+        s.expect(ident, .Local { repo: repo.clone(), path })
+    }
+}
+
+// Answers
+
+/// Handles the event just read with `Mac.next`.
+pub fn Store.answer(mut s: Store) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ident = Mac.event_ident()
+    let at = s.pending.len()
+    for i in 0..s.pending.len() { if s.pending[i].ident == ident { at = i } }
+    let done = s.pending.swap_remove(at) catch { NotFound { .. } => return }
+    let status = Mac.event_status()
+    s.now = wall()
+    match done.want {
+        .GhToken => {
+            s.connecting = false
+            let token = taken(Mac.event_body()).trim()
+            if status == 0 && !token.is_empty() {
+                s.connected(token)
+            } else if status == -1 {
+                s.error = "GitHub CLI not found: run `brew install gh`, then `gh auth login`, or save a token in Settings"
+            } else {
+                s.error = "not logged in: run `gh auth login` in a terminal, or save a token in Settings"
+            }
+        }
+        .Accounts => s.accounts = parse_accounts(taken(Mac.event_body()))
+        .Local { repo, path } => if status == 0 {
+            s.locals.insert(repo.clone(), parse_checkout(path, taken(Mac.event_body())))
+        } else {
+            let _ = s.locals.remove(repo)
+        }
+        .Overviews { repos } => try {
+            s.check_status(status)?
+            s.overviews = parse_overviews(repos, taken(Mac.event_body()))?
+            s.overview_error = ""
+        } catch { Refused { why } => s.overview_error = "pull requests and issues: $why" }
+        .Runs { repo } => s.take_runs(repo, status) catch { Refused { why } => s.finish(repo, why) }
+        .Jobs { repo, run } => s.take_jobs(repo, run, status) catch { Refused { why } => s.finish(repo, why) }
+    }
+}
+
+fn number(name: str) -> Option<u64> needs { Mac } { (try std.num.parse_u64(header(name))).ok() }
+
+fn Store.track_quota(mut s: Store) needs { Mac } {
+    let .Some(limit) = number("x-ratelimit-limit") else { return }
+    let .Some(remaining) = number("x-ratelimit-remaining") else { return }
+    let .Some(reset) = number("x-ratelimit-reset") else { return }
+    s.quota = .Some(Quota { limit, remaining, reset: reset.to_i64() })
+}
+
+fn Store.check_status(mut s: Store, status: i64) needs { Mac, std.sys.Clock } fails { Refused } {
+    if status >= 200 && status < 300 { return }
+    if status == 0 { fail Refused { why: taken(Mac.event_body()) } }
+    let wait = number("retry-after")
+    let exhausted = number("x-ratelimit-remaining") == Option.Some(0)
+    if status == 429 || (status == 403 && (exhausted || wait.is_some())) {
+        let reset: Option<u64> = if exhausted { number("x-ratelimit-reset") } else { .None }
+        s.blocked_until = if reset is .Some(at) { at.to_i64() } else { s.now + (wait ?? 60).to_i64() }
+        s.check_block()?
+    }
+    fail Refused { why: match status {
+        401 => "GitHub rejected the token"
+        403 => "the token has no access"
+        404 => "not found, or the token has no access"
+        _ => "GitHub answered $status"
+    } }
+}
+
+/// The body of a GET, from the cache when it did not change.
+fn Store.body(mut s: Store, path: str, status: i64) -> str needs { Mac, std.sys.Clock } fails { Refused } {
+    if status != 0 { s.track_quota() }
+    if status == 304 {
+        if s.cache.get_view(path) is .Some(cached) { return cached.body.clone() }
+        fail Refused { why: "304 without a cached body" }
+    }
+    s.check_status(status)?
+    let body = taken(Mac.event_body())
+    let etag = header("etag")
+    if !etag.is_empty() { s.cache.insert(path.clone(), Cached { etag, body: body.clone() }) }
+    body
+}
+
+fn Store.take_runs(mut s: Store, repo: str, status: i64) needs { Mac, std.sys.Clock, std.sys.Env } fails { Refused } {
+    let runs = parse_runs(s.body(runs_path(repo), status)?)?
+    let .Some(i) = s.find(repo) else { return }
+    s.repos[i].next_jobs = Map.new()
+    s.repos[i].waiting = 0
+    let active: Vec<u64> = []
+    if s.settings.features.job_progress {
+        for run in runs { if run.is_active() { active.push(run.id) } }
+    }
+    s.repos[i].next_runs = move runs
+    for run in active {
+        s.get(jobs_path(repo, run), .Jobs { repo: repo.clone(), run })?
+        s.repos[i].waiting += 1
+    }
+    // Finished runs never ask for their jobs again.
+    let kept: Map<str, Cached> = Map.new()
+    let prefix = "/repos/$repo/actions/runs/"
+    for (path, cached) in std.mem.replace(mut s.cache, Map.new()).into_entries() {
+        let used = !path.starts_with(prefix)
+        for run in active { if path == jobs_path(repo, run) { used = true } }
+        if used { kept.insert(path.clone(), cached.clone()) }
+    }
+    s.cache = move kept
+    if active.is_empty() { s.finish(repo, "") }
+}
+
+fn Store.take_jobs(mut s: Store, repo: str, run: u64, status: i64) needs { Mac, std.sys.Clock } fails { Refused } {
+    let progress = parse_jobs(s.body(jobs_path(repo, run), status)?)?
+    let .Some(i) = s.find(repo) else { return }
+    s.repos[i].next_jobs.insert(run, move progress)
+    s.repos[i].waiting -= 1
+    if s.repos[i].waiting == 0 { s.finish(repo, "") }
+}
+
+/// Ends a poll of a repository; `error` is empty when it went well.
+fn Store.finish(mut s: Store, repo: str, error: str) needs { Mac } {
+    s.pending.retain { p => match p.want {
+        .Runs { repo: other } | .Jobs { repo: other, .. } => other != repo
+        _ => true
+    } }
+    let .Some(i) = s.find(repo) else { return }
+    let ended: Vec<Run> = []
+    s.repos[i].fetching = false
+    s.repos[i].requested = false
+    s.repos[i].error = error.clone()
+    if error.is_empty() {
+        let runs = std.mem.take(mut s.repos[i].next_runs)
+        ended = newly_finished(s.repos[i].runs, runs)
+        s.repos[i].runs = move runs
+        s.repos[i].jobs = std.mem.replace(mut s.repos[i].next_jobs, Map.new())
+        s.repos[i].loaded = true
+        s.updated = .Some(s.now)
+    }
+    let active = false
+    for run in s.repos[i].runs { if run.is_active() { active = true } }
+    s.repos[i].due = s.now + poll_interval(active, s.quota, s.settings, s.now)
+    if s.settings.features.notifications {
+        for run in ended { if s.is_shown(run) { notify_finished(repo, run, s.now) } }
+    }
+}
+
+pub fn poll_interval(active: bool, quota: Option<Quota>, settings: Settings, now: i64) -> i64 {
+    let interval = settings.interval(active)
+    if quota is .Some(q) && q.reset > now && q.remaining * 10 < q.limit { return std.num.max(interval, LOW_QUOTA_SECS) }
+    interval
+}
+
+/// Runs that ended since the previous poll, including those that started after it.
+pub fn newly_finished(before: Vec<Run>, after: Vec<Run>) -> Vec<Run> {
+    let ended: Vec<Run> = []
+    if before.is_empty() { return ended }
+    let newest: u64 = 0
+    for run in before { newest = std.num.max(newest, run.id) }
+    for run in after {
+        if run.is_active() { continue }
+        let new = run.id > newest
+        for old in before { if old.id == run.id && old.is_active() { new = true } }
+        if new { ended.push(run.clone()) }
+    }
+    ended
+}
+
+fn notify_finished(repo: str, run: Run, now: i64) needs { Mac } {
+    let outcome = match run.state() {
+        .Success => "✅"
+        .Failure => "❌"
+        _ => "⚪"
+    }
+    Mac.notify("$outcome ${repo_name(repo)} · ${run.branch()}",
+        "${run.workflow()} in ${duration(run.elapsed(now))}: ${run.display_title}", run.html_url)
+}
+
+// What the views read
+
+pub fn Store.is_shown(s: Store, run: Run) -> bool {
+    s.settings.features.runs && (!s.settings.deploys_only || run.is_deploy(s.settings.deploy_branches))
+}
+
+/// The runs to show of a repository, by their place in it.
+pub fn Store.shown(s: Store, i: u64) -> Vec<u64> {
+    let runs: Vec<u64> = []
+    for n in 0..s.repos[i].runs.len() { if s.is_shown(s.repos[i].runs[n]) { runs.push(n) } }
+    runs
+}
+
+/// Repository and run of everything to show: active first, then the most recent.
+pub fn Store.all_runs(s: Store) -> Vec<(u64, u64)> {
+    let runs: Vec<(bool, i64, u64, u64)> = []
+    for i in 0..s.repos.len() {
+        for n in s.shown(i) { runs.push((!s.repos[i].runs[n].is_active(), 0 - s.repos[i].runs[n].started, i, n)) }
+    }
+    runs.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    [(r.2, r.3) for r in runs]
+}
+
+pub fn Store.active_count(s: Store) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.repos.len() { for n in s.shown(i) { if s.repos[i].runs[n].is_active() { count += 1 } } }
+    count
+}
+
+/// Running with any active run, otherwise the state of the latest one.
+pub fn Store.repo_state(s: Store, i: u64) -> Option<RunState> {
+    let shown = s.shown(i)
+    for n in shown { if s.repos[i].runs[n].is_active() { return .Some(.Running) } }
+    if shown.is_empty() { .None } else { .Some(s.repos[i].runs[shown[0]].state()) }
+}
+
+/// Most relevant state across repositories, for the menu bar.
+pub fn Store.overall(s: Store) -> Option<RunState> {
+    let worst: Option<RunState> = .None
+    for i in 0..s.repos.len() {
+        if s.repo_state(i) is .Some(state) { worst = .Some(if worst is .Some(w) { std.num.min(w, state) } else { state }) }
+    }
+    worst
+}
+
+/// Everything wrong right now. Repositories with the same problem share a line.
+pub fn Store.problems(s: Store) -> Vec<str> {
+    let problems: Vec<str> = []
+    for text in [s.file_error.clone(), s.error.clone(), s.overview_error.clone()] {
+        if !text.is_empty() { problems.push(text.clone()) }
+    }
+    let errors: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new()
+    for repo in s.repos {
+        if repo.error.is_empty() { continue }
+        let names = errors.get_cloned(repo.error) ?? []
+        names.push(repo_name(repo.name))
+        errors.insert(repo.error.clone(), names)
+    }
+    errors.for_each { error, names => problems.push("${std.text.join(names, ", ")}: $error") }
+    problems
+}

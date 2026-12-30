@@ -1,0 +1,178 @@
+namespace onyx
+
+/// What is being typed in the settings page, and what it last said.
+pub struct Form {
+    pub token: str = ""
+    pub repo: str = ""
+    pub branches: str = ""
+    pub root: str = ""
+    pub invalid_repo: bool = false
+    pub login: bool = false
+}
+
+pub const ACTIVE_CHOICES: [u64; 4] = [5, 10, 20, 30]
+pub const IDLE_CHOICES: [u64; 4] = [15, 30, 60, 120]
+pub const SCALES: [(Scale, str); 3] = [(.Small, "Small"), (.Medium, "Medium"), (.Large, "Large")]
+
+pub fn branch_list(text: str) -> Vec<str> {
+    let branches: Vec<str> = []
+    for part in text.split(",") { if !part.trim().is_empty() { branches.push(part.trim()) } }
+    branches
+}
+
+pub fn masked(token: str) -> str {
+    let dots = ""
+    for _ch in token.chars() { dots.push("•") }
+    dots
+}
+
+/// The token after an edit of its dots. What is typed or pasted goes where it was put; deleting clears it all,
+/// because the dots do not tell which part is gone.
+pub fn unmasked(token: str, edited: str) -> str {
+    let count: u64 = 0
+    for _ch in token.chars() { count += 1 }
+    let (before, dots, added) = (0u64, 0u64, "")
+    for ch in edited.chars() {
+        if ch == 0x2022 {
+            dots += 1
+            if added.is_empty() { before += 1 }
+        } else {
+            added.push_scalar(ch)
+        }
+    }
+    if dots != count { return added }
+    "${token[..before]}$added${token[before..]}"
+}
+
+pub fn logins(s: Store) -> Vec<(str, Auth)> {
+    let choices: Vec<(str, Auth)> = [("Active gh login", Auth.Gh(.None))]
+    for name in s.accounts { choices.push((name.clone(), Auth.Gh(.Some(name.clone())))) }
+    choices.push(("Token", Auth.Token))
+    choices
+}
+
+priv fn section(mut v: ui.View<Msg>, l: Look, title: str, body: (mut ui.View<Msg>) -> ()) {
+    v.col(title, ui.Box { gap: 0.5 * l.rem }) { mut v =>
+        write(mut v, "title", title, l.strong(), l.text)
+        v.describe_heading()
+        body(mut v)
+        v.spacer("end", .Fill, .Fixed { pt: 0.5 * l.rem })
+        let style = v.style(ui.Style { bg: .Some(l.border) })
+        v.rect("line", ui.Box { h: .Fixed { pt: 1.0 }, style })
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, l: Look, label: str, selected: bool, move msg: Msg) needs { Mac } {
+    control(mut v, l, label, Control { label: label.clone(), selected, outlined: true }, move msg)
+}
+
+/// Rows of choices as wide as the page.
+priv fn wrap(mut v: ui.View<Msg>, l: Look, labels: Vec<str>) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..labels.len() {
+        let w = v.measure_text(labels[i], l.body()) + 1.25 * l.rem + 2.0
+        if used + w > 27.0 * l.rem - 2.0 && used > 0.0 {
+            rows.push([])
+            used = 0.0
+        }
+        used += w
+        let last = rows.len() - 1
+        rows[last].push(i)
+    }
+    rows
+}
+
+priv fn choices(mut v: ui.View<Msg>, l: Look, labels: Vec<str>, selected: Option<u64>, pick: u64 -> Msg) needs { Mac } {
+    let rows = wrap(mut v, l, labels)
+    v.col("choices", ui.Box { gap: 0.25 * l.rem }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { gap: 0.25 * l.rem }) { mut v =>
+                for i in rows[r] { choice(mut v, l, labels[i], selected == Option.Some(i), pick(i)) }
+            }
+        }
+    }
+}
+
+priv fn input(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, move enter: Msg, send: (move str) -> Msg) {
+    let style = v.style(ui.Style { font: l.body(), color: .Some(if value.is_empty() { l.muted } else { l.text }), pad: l.pad(0.5, 0.2), radius: 0.375 * l.rem, border_w: 1.0, border: .Some(l.border), bg: .Some(l.bg) })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 1.75 * l.rem }, style }, send)
+    v.on_key(.Enter, ui.Mods {}, move enter)
+}
+
+pub fn preferences(a: App, l: Look, mut v: ui.View<Msg>) needs { Mac } {
+    let s = a.store.settings
+    v.col("preferences", ui.Box { gap: l.rem, pad: l.pad(1.0, 1.0) }) { mut v =>
+        section(mut v, l, "Size") { mut v =>
+            v.row("scales", ui.Box { gap: 0.25 * l.rem }) { mut v =>
+                for (scale, name) in SCALES { choice(mut v, l, name, s.scale == scale, .Size(scale)) }
+            }
+        }
+        section(mut v, l, "Show") { mut v =>
+            let labels: Vec<str> = []
+            for name in PRESETS { labels.push(name.clone()) }
+            let current = PRESETS.len()
+            for i in 0..PRESETS.len() { if preset(i) == s.features { current = i } }
+            // Tells that the toggles match no preset; there is nothing to apply.
+            if current == PRESETS.len() { labels.push("Custom") }
+            choices(mut v, l, labels, .Some(current), { i => Msg.Preset(i) })
+            let on = s.features.list()
+            for i in 0..FEATURES.len() { toggle(mut v, l, FEATURES[i], FEATURES[i], on[i], .Flip(i)) }
+            if s.features.local {
+                hint(mut v, l, "about", "Folder with your checkouts")
+                input(mut v, l, "root", "~/Projects", a.form.root, .Commit, { move text => Msg.RootText(text) })
+            }
+        }
+        section(mut v, l, "App") { mut v =>
+            toggle(mut v, l, "login", "Start at login", a.form.login, .Login)
+            control(mut v, l, "edit", Control { label: "Edit settings.json", about: "Changes apply as soon as you save the file", outlined: true }, .EditFile)
+        }
+        section(mut v, l, "Repositories") { mut v =>
+            for i in 0..s.repos.len() {
+                v.row_ix(i, ui.Box { align: .Center, gap: 0.25 * l.rem }) { mut v =>
+                    let name = fit(mut v, s.repos[i], l.body(), 22.0 * l.rem)
+                    write(mut v, "name", name, l.body(), l.text)
+                    v.space()
+                    control(mut v, l, "up", Control { icon: "arrow.up", about: "Move up" }, .MoveUp(i))
+                    control(mut v, l, "remove", Control { icon: "xmark", about: "Remove" }, .Remove(i))
+                }
+            }
+            v.row("add", ui.Box { align: .Center, gap: 0.5 * l.rem }) { mut v =>
+                input(mut v, l, "repo", "owner/name or GitHub URL", a.form.repo, .AddRepo, { move text => Msg.RepoText(text) })
+                control(mut v, l, "button", Control { label: "Add", outlined: true }, .AddRepo)
+            }
+            if a.form.invalid_repo { write(mut v, "invalid", "Write it as owner/name.", l.small(), l.danger) }
+        }
+        section(mut v, l, "Filter") { mut v =>
+            toggle(mut v, l, "deploys", "Only runs on deploy branches", s.deploys_only, .Deploys)
+            if s.deploys_only { input(mut v, l, "branches", "main, stage", a.form.branches, .Commit, { move text => Msg.BranchText(text) }) }
+        }
+        section(mut v, l, "Refresh") { mut v =>
+            hint(mut v, l, "active", "While something runs")
+            v.row("active-choices", ui.Box { gap: 0.25 * l.rem }) { mut v =>
+                for n in ACTIVE_CHOICES { choice(mut v, l, "${n}s", s.active_secs == n, .Active(n)) }
+            }
+            hint(mut v, l, "idle", "Otherwise")
+            v.row("idle-choices", ui.Box { gap: 0.25 * l.rem }) { mut v =>
+                for n in IDLE_CHOICES { choice(mut v, l, "${n}s", s.idle_secs == n, .Idle(n)) }
+            }
+        }
+        section(mut v, l, "Account") { mut v =>
+            hint(mut v, l, "about", "Onyx uses your GitHub CLI login. Run `gh auth login` in a terminal to add one.")
+            let logins = logins(a.store)
+            let labels: Vec<str> = []
+            let current: Option<u64> = .None
+            for i in 0..logins.len() {
+                labels.push(logins[i].0.clone())
+                if logins[i].1.json() == s.auth { current = .Some(i) }
+            }
+            choices(mut v, l, labels, current, { i => Msg.Account(i) })
+            if s.login() is .Token {
+                v.row("token", ui.Box { align: .Center, gap: 0.5 * l.rem }) { mut v =>
+                    input(mut v, l, "field", "Personal access token", masked(a.form.token), .SaveToken, { move text => Msg.TokenText(text) })
+                    control(mut v, l, "save", Control { label: "Save in Keychain", outlined: true }, .SaveToken)
+                }
+            }
+        }
+    }
+}

@@ -9,6 +9,7 @@ import os
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -127,39 +128,37 @@ class GitHub(BaseHTTPRequestHandler):
         pass
 
 
-def screenshot(name, view, preset, commands=(), appearance="dark"):
+def screenshot(name, view, *flags, preset="default"):
     with tempfile.TemporaryDirectory() as home:
         folder = Path(home, "Library/Application Support/Onyx")
         folder.mkdir(parents=True)
         features = {"history": True, "issues": True, "releases": True} if preset == "full" else {}
         settings = {"repos": [f"acme/{repo}" for repo in REPOS], "view": view, "scale": "large", "features": features}
         (folder / "settings.json").write_text(json.dumps(settings))
-        script = ["wait 3500", f"appearance {appearance}", *commands, "wait 500", f"screenshot {OUTPUT / name}.png", "quit"]
         environment = {
             "HOME": home,
             "PATH": os.environ["PATH"],
             "GH_TOKEN": "demo",
             "ONYX_API": f"http://127.0.0.1:{server.server_port}",
-            "GPUI_KIT_DRIVER": "stdin",
         }
-        subprocess.run(
-            [ROOT / "target/debug/onyx", "--open"],
-            input="\n".join(script) + "\n",
-            env=environment,
-            text=True,
-            check=True,
-            timeout=60,
-            stdout=subprocess.DEVNULL,
-        )
+        command = [ROOT / "dist/demo", "--open", "--screenshot", OUTPUT / f"{name}.png", *flags]
+        subprocess.run(command, env=environment, check=True, timeout=30)
         print(name)
 
 
-subprocess.run(["cargo", "build", "--features", "driver"], cwd=ROOT, check=True)
+(ROOT / "dist").mkdir(exist_ok=True)
+blood = Path.home() / ".blood/bin/blood"
+subprocess.run([blood, "build", "-o", "dist/demo"], cwd=ROOT, check=True)
 OUTPUT.mkdir(parents=True, exist_ok=True)
 server = ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-screenshot("cards", "cards", "default")
-screenshot("cards-light", "cards", "full", appearance="light")
-screenshot("list", "list", "default")
-screenshot("runs", "runs", "default")
-screenshot("settings", "cards", "default", ["click label:Settings"])
+with ThreadPoolExecutor() as pool:
+    shots = [
+        pool.submit(screenshot, "cards", "cards"),
+        pool.submit(screenshot, "cards-light", "cards", "--light", preset="full"),
+        pool.submit(screenshot, "list", "list"),
+        pool.submit(screenshot, "runs", "runs"),
+        pool.submit(screenshot, "settings", "cards", "--settings"),
+    ]
+    for shot in shots:
+        shot.result()

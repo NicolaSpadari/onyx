@@ -1,0 +1,183 @@
+namespace onyx
+
+/// Ordered by how much it deserves attention.
+@derive(Copy, Eq, Ord, Show)
+pub enum RunState { Running, Queued, Failure, Success, Neutral }
+
+@derive(Eq, std.Json) pub struct Actor { pub login: str }
+
+@derive(Eq, std.Json)
+pub struct Run {
+    pub id: u64
+    pub name: Option<str>
+    pub display_title: str
+    pub head_branch: Option<str>
+    pub event: str
+    pub status: str
+    pub conclusion: Option<str>
+    pub workflow_id: u64
+    pub html_url: str
+    pub run_started_at: str
+    pub updated_at: str
+    pub actor: Option<Actor>
+    /// Unix times of the two dates above, filled after decoding.
+    pub started: i64 = 0
+    pub updated: i64 = 0
+}
+
+pub fn Run.is_active(r: Run) -> bool { r.status != "completed" }
+
+pub fn Run.state(r: Run) -> RunState {
+    if r.status == "in_progress" { return .Running }
+    if r.is_active() { return .Queued }
+    let end = r.conclusion ?? ""
+    if end == "success" { return .Success }
+    if end == "failure" || end == "timed_out" || end == "startup_failure" { .Failure } else { .Neutral }
+}
+
+/// Workflows without a `name` are reported by GitHub with their file path.
+pub fn Run.workflow(r: Run) -> str {
+    let name = r.name ?? "Workflow"
+    if name.starts_with(".github/") { repo_name(name) } else { name.clone() }
+}
+
+pub fn Run.branch(r: Run) -> str { (r.head_branch ?? "-").clone() }
+
+pub fn Run.elapsed(r: Run, now: i64) -> i64 {
+    std.num.max((if r.is_active() { now } else { r.updated }) - r.started, 0)
+}
+
+pub fn Run.is_deploy(r: Run, branches: Vec<str>) -> bool {
+    !r.event.starts_with("pull_request") && branches.contains(r.branch())
+}
+
+/// Median duration of the successful runs of the same workflow, preferring the same branch.
+pub fn expected_duration(runs: Vec<Run>, run: Run) -> Option<i64> {
+    for same_branch in [true, false] {
+        let durations: Vec<i64> = []
+        for other in runs {
+            if other.workflow_id != run.workflow_id || !(other.state() is .Success) { continue }
+            if same_branch && other.head_branch != run.head_branch { continue }
+            durations.push(other.elapsed(0))
+        }
+        durations.sort()
+        if durations.len() > 0 { return .Some(durations[durations.len() / 2]) }
+    }
+    .None
+}
+
+@derive(std.Json) struct RunsPage { workflow_runs: Vec<Run> }
+
+priv fn seconds(date: str) -> i64 fails { Refused } {
+    let at = std.time.parse_rfc3339(date) catch { _ => fail Refused { why: "GitHub sent the date \"$date\"" } }
+    at.ns / 1_000_000_000
+}
+
+pub fn parse_runs(json: str) -> Vec<Run> fails { Refused } {
+    let page = std.json.decode<RunsPage>(json) catch { e => fail Refused { why: e.format() } }
+    for run in mut page.workflow_runs {
+        run.started = seconds(run.run_started_at)?
+        run.updated = seconds(run.updated_at)?
+    }
+    page.workflow_runs
+}
+
+@derive(Eq)
+pub struct JobProgress { pub done: u64, pub total: u64, pub current: Option<str> }
+
+@derive(std.Json) struct Step { name: str, status: str }
+@derive(std.Json) struct Job { name: str, status: str, steps: Vec<Step> = [] }
+@derive(std.Json) struct JobsPage { jobs: Vec<Job> }
+
+pub fn parse_jobs(json: str) -> JobProgress fails { Refused } {
+    let page = std.json.decode<JobsPage>(json) catch { e => fail Refused { why: e.format() } }
+    let p = JobProgress { done: 0, total: page.jobs.len(), current: .None }
+    for job in page.jobs {
+        if job.status == "completed" { p.done += 1 }
+        if job.status != "in_progress" || p.current.is_some() { continue }
+        p.current = .Some(job.name.clone())
+        for step in job.steps {
+            if step.status == "in_progress" {
+                p.current = .Some("${job.name} › ${step.name}")
+                break
+            }
+        }
+    }
+    p
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(Eq, std.Json)
+pub struct Release { pub tag_name: str, pub url: str }
+
+@derive(std.Json) struct Count { totalCount: u64 }
+@derive(std.Json) struct Node { pullRequests: Count, issues: Count, latestRelease: Option<Release> }
+@derive(std.Json) struct Problem { message: str }
+@derive(std.Json) struct Answer { data: Option<Map<str, Option<Node>>>, errors: Vec<Problem> = [] }
+
+pub struct Overview { pub pulls: u64, pub issues: u64, pub release: Option<Release> }
+
+/// Open pull requests, issues and latest release of every repository in a single request.
+pub fn overviews_query(repos: Vec<str>) -> str {
+    let fields = ""
+    for i in 0..repos.len() {
+        let names = repos[i].split("/")
+        fields.push("r$i: repository(owner: \"${names[0]}\", name: \"${names[1]}\") { pullRequests(states: OPEN) { totalCount } issues(states: OPEN) { totalCount } latestRelease { tagName url } } ")
+    }
+    "{\"query\":${std.json.encode("{ $fields }")}}"
+}
+
+/// Repositories without access are missing from the result.
+pub fn parse_overviews(repos: Vec<str>, json: str) -> Map<str, Overview> fails { Refused } {
+    let answer = std.json.decode<Answer>(json) catch { e => fail Refused { why: e.format() } }
+    let .Some(data) = answer.data else {
+        fail Refused { why: if answer.errors.len() > 0 { answer.errors[0].message.clone() } else { "GraphQL error" } }
+    }
+    let found: Map<str, Overview> = Map.new()
+    for i in 0..repos.len() {
+        if (data.lookup("r$i") ?? .None) is .Some(node) {
+            found.insert(repos[i].clone(), Overview {
+                pulls: node.pullRequests.totalCount, issues: node.issues.totalCount, release: node.latestRelease.clone()
+            })
+        }
+    }
+    found
+}
+
+@derive(Copy) pub struct Quota { pub limit: u64, pub remaining: u64, pub reset: i64 }
+
+@derive(std.Json) struct Login { login: str }
+@derive(std.Json) struct Hosts { hosts: Map<str, Vec<Login>> }
+
+pub fn parse_accounts(json: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let status = std.json.decode<Hosts>(json) ?? Hosts { hosts: Map.new() }
+    for login in (status.hosts.lookup("github.com") ?? []) { names.push(login.login.clone()) }
+    names
+}
+
+@derive(Eq)
+pub struct Checkout {
+    pub path: str = ""
+    pub branch: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub changes: u64 = 0
+}
+
+/// Reads the output of `git status --porcelain=v2 --branch`.
+pub fn parse_checkout(path: str, output: str) -> Checkout {
+    let c = Checkout { path: path.clone() }
+    for line in output.lines() {
+        if line.starts_with("# branch.head ") {
+            c.branch = line["# branch.head ".len()..].clone()
+        } else if line.starts_with("# branch.ab +") {
+            let counts = line["# branch.ab +".len()..].clone().split(" -")
+            c.ahead = std.num.parse_u64(counts[0]) ?? 0
+            if counts.len() > 1 { c.behind = std.num.parse_u64(counts[1]) ?? 0 }
+        } else if !line.starts_with("#") {
+            c.changes += 1
+        }
+    }
+    c
+}

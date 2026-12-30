@@ -1,0 +1,165 @@
+namespace onyx
+
+/// Why something did not work, for the user.
+pub struct Refused { pub why: str }
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, std.Json)
+pub enum Layout { Cards, List, Runs }
+
+@std.Json(rename_all: "snake_case")
+@derive(Copy, Eq, std.Json)
+pub enum Scale { Small, Medium, Large }
+
+/// Text and spacing are multiples of it.
+pub fn Scale.font_size(s: Scale) -> f32 {
+    match s {
+        .Small => 12.5
+        .Medium => 14.0
+        .Large => 16.0
+    }
+}
+
+@derive(Eq)
+pub enum Auth {
+    /// Token of a `gh` login; `None` follows the account active in `gh`.
+    Gh(Option<str>)
+    /// Personal access token kept in the Keychain.
+    Token
+}
+
+/// The JSON of a login: `"token"`, `{"gh":null}` or `{"gh":"user"}`.
+pub fn Auth.json(a: Auth) -> str {
+    match a {
+        .Token => "\"token\""
+        .Gh(user) => "{\"gh\":${std.json.encode(user)}}"
+    }
+}
+
+@derive(std.Json) struct GhLogin { gh: Option<str> }
+
+priv fn parse_auth(json: str) -> Auth fails { std.json.Bad } {
+    if json.trim() == "\"token\"" { return .Token }
+    .Gh(std.json.decode<GhLogin>(json)?.gh)
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Features {
+    pub runs: bool = true
+    pub job_progress: bool = true
+    pub history: bool = false
+    pub pulls: bool = true
+    pub issues: bool = false
+    pub releases: bool = false
+    pub local: bool = false
+    pub quota: bool = true
+    pub notifications: bool = true
+    pub menu_bar_count: bool = true
+}
+
+pub const FEATURES: [str; 10] = [
+    "Actions runs", "Current job and step", "Duration bars and success rate", "Pull requests", "Issues",
+    "Latest release", "Local checkout", "API quota", "Notify when a run ends", "Active count in the menu bar",
+]
+
+/// The toggles in the order of `FEATURES`.
+pub fn Features.list(f: Features) -> [bool; 10] {
+    [f.runs, f.job_progress, f.history, f.pulls, f.issues, f.releases, f.local, f.quota, f.notifications, f.menu_bar_count]
+}
+
+pub fn Features.of(on: [bool; 10]) -> Features {
+    Features {
+        runs: on[0], job_progress: on[1], history: on[2], pulls: on[3], issues: on[4]
+        releases: on[5], local: on[6], quota: on[7], notifications: on[8], menu_bar_count: on[9]
+    }
+}
+
+pub const PRESETS: [str; 5] = ["Minimal", "Default", "CI", "Repositories", "Full"]
+
+/// The toggles of a preset, by its place in `PRESETS`.
+pub fn preset(i: u64) -> Features {
+    match i {
+        0 => Features { job_progress: false, pulls: false, quota: false }
+        1 => Features {}
+        2 => Features { history: true, pulls: false }
+        3 => Features {
+            runs: false, job_progress: false, quota: false, notifications: false, menu_bar_count: false
+            issues: true, releases: true, local: true
+        }
+        _ => Features { history: true, issues: true, releases: true, local: true }
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Settings {
+    pub repos: Vec<str> = []
+    pub view: Layout = .Cards
+    pub scale: Scale = .Medium
+    @std.Json(raw) pub auth: str = "{\"gh\":null}"
+    pub active_secs: u64 = 10
+    pub idle_secs: u64 = 30
+    pub deploys_only: bool = false
+    pub deploy_branches: Vec<str> = ["main", "master", "stage"]
+    pub local_root: str = ""
+    pub features: Features = Features {}
+}
+
+pub fn Settings.login(s: Settings) -> Auth { parse_auth(s.auth) ?? Auth.Gh(.None) }
+
+pub fn Settings.interval(s: Settings, active: bool) -> i64 {
+    if active { std.num.max(s.active_secs, 5).to_i64() } else { std.num.max(s.idle_secs, 10).to_i64() }
+}
+
+pub fn parse_settings(json: str) -> Settings fails { Refused } {
+    let s = std.json.decode<Settings>(json) catch { e => fail Refused { why: e.format_in(json) } }
+    s.auth = (parse_auth(s.auth) catch { _ => fail Refused { why: "auth is \"token\", {\"gh\": null} or {\"gh\": \"user\"}" } }).json()
+    for repo in s.repos {
+        if parse_repo(repo) != Option.Some(repo.clone()) { fail Refused { why: "write the repository \"$repo\" as owner/name" } }
+    }
+    s
+}
+
+/// Accepts `owner/name` or a GitHub URL. The names end up in API paths and GraphQL strings.
+pub fn parse_repo(input: str) -> Option<str> {
+    let path = input.trim().replace("https://github.com/", "")
+    let parts: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    if parts.len() < 2 { return .None }
+    let name = parts[1].clone()
+    if name.ends_with(".git") { name = name[..name.len() - 4].clone() }
+    for part in [parts[0].clone(), name.clone()] {
+        if part.is_empty() { return .None }
+        for ch in part.chars() {
+            let letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+            if !letter && ch != '-' && ch != '_' && ch != '.' { return .None }
+        }
+    }
+    .Some("${parts[0]}/$name")
+}
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+pub fn settings_folder() -> str needs { std.sys.Env } { "${home()}/Library/Application Support/Onyx" }
+
+pub fn settings_path() -> str needs { std.sys.Env } { "${settings_folder()}/settings.json" }
+
+/// When the settings file last changed; `None` without a file.
+pub fn settings_version() -> Option<i64> needs { std.sys.Env, std.sys.Fs } {
+    let found = try std.sys.Fs.stat(settings_path())
+    if found is .Ok(stat) { .Some(stat.modified.ns) } else { .None }
+}
+
+/// A missing file means first launch.
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    if settings_version() is .None { return Settings {} }
+    let text = std.sys.Fs.read_text(settings_path()) catch { _ => fail Refused { why: "the file cannot be read" } }
+    parse_settings(text)?
+}
+
+pub fn Settings.save(s: Settings) needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let text = std.json.format_pretty(std.json.encode(s)) ?? std.json.encode(s)
+    try {
+        std.sys.Fs.make_dir_all(settings_folder())?
+        std.sys.Fs.write_atomic(settings_path(), text)?
+    } catch { e => fail Refused { why: "$e" } }
+}
