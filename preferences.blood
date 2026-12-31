@@ -100,7 +100,7 @@ priv fn input(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, mo
     v.on_key(.Enter, ui.Mods {}, move enter)
 }
 
-pub const VERSION: str = "2.0.2"
+pub const VERSION: str = "2.0.3"
 /// The version of Blood it is built with: the `toolchain` of `package.blood`.
 pub const BLOOD: str = "0.0.28"
 
