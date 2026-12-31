@@ -102,7 +102,7 @@ priv fn input(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, mo
 
 pub const VERSION: str = "2.0.2"
 /// The version of Blood it is built with: the `toolchain` of `package.blood`.
-pub const BLOOD: str = "0.0.27"
+pub const BLOOD: str = "0.0.28"
 
 pub fn preferences(a: App, l: Look, mut v: ui.View<Msg>) needs { Mac } {
     let s = a.store.settings
